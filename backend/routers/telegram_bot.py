@@ -4,13 +4,17 @@ import secrets
 from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
+
+from backend.bot_harness import agent, db
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/telegram", tags=["Telegram Bot"])
 
 WEBAPP_URL = os.getenv("TELEGRAM_WEBAPP_URL", "https://holograms.media").strip()
+REJECT_TEXT = "Извините, этот бот сейчас доступен только приглашённым пользователям."
+ERROR_TEXT = "Не удалось получить ответ. Попробуйте позже."
 
 
 def _get_bot_token() -> str:
@@ -31,27 +35,72 @@ async def _tg_call(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return resp.json()
 
 
-def _welcome_payload(chat_id: int) -> Dict[str, Any]:
-    nl = chr(10)
-    return {
-        "chat_id": chat_id,
-        "text": f"Holograms.media — пространственный XR-синтезатор и визуализация звука.{nl}{nl}Нажмите кнопку ниже, чтобы открыть Mini App:",
-        "reply_markup": {
-            "inline_keyboard": [
-                [
-                    {
-                        "text": "Открыть Holograms.media",
-                        "web_app": {"url": WEBAPP_URL},
-                    }
-                ]
-            ]
-        },
-    }
+def _split_text(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        chunks.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+async def _send_message(chat_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> None:
+    for index, chunk in enumerate(_split_text(text)):
+        payload: Dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+        if index == 0 and reply_markup:
+            payload["reply_markup"] = reply_markup
+        await _tg_call("sendMessage", payload)
+
+
+async def _process_update(update: Dict[str, Any]) -> None:
+    message = update.get("message") or update.get("edited_message")
+    if not isinstance(message, dict):
+        return
+    chat_id = (message.get("chat") or {}).get("id")
+    user_id = (message.get("from") or {}).get("id") or chat_id
+    text = (message.get("text") or "").strip()
+    if not chat_id or not text:
+        return
+    chat_id = int(chat_id)
+    user_id = int(user_id)
+    if user_id not in agent.ALLOWED_IDS or chat_id != user_id:
+        try:
+            await _send_message(chat_id, REJECT_TEXT)
+        except Exception as exc:
+            logger.warning("Telegram reject send failed: %s", exc)
+        return
+    try:
+        await _tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    except Exception as exc:
+        logger.warning("Telegram sendChatAction failed: %s", exc)
+    try:
+        command = agent.handle_command(chat_id, text)
+        if command is not None:
+            await _send_message(chat_id, command["text"], command.get("reply_markup"))
+            return
+        reply = await agent.answer(chat_id, text)
+        await _send_message(chat_id, reply)
+    except Exception as exc:
+        logger.warning("Bot processing failed: %s", exc)
+        try:
+            await _send_message(chat_id, ERROR_TEXT)
+        except Exception as send_exc:
+            logger.warning("Telegram error send failed: %s", send_exc)
 
 
 @router.post("/webhook")
 async def telegram_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
 ):
     expected_secret = _get_webhook_secret()
@@ -65,18 +114,15 @@ async def telegram_webhook(
         update = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(update, dict):
+        raise HTTPException(status_code=400, detail="Invalid update")
 
-    message = update.get("message") or update.get("edited_message")
-    if isinstance(message, dict):
-        chat = message.get("chat") or {}
-        chat_id = chat.get("id")
-        text = (message.get("text") or "").strip()
-        if chat_id and text:
-            try:
-                await _tg_call("sendMessage", _welcome_payload(int(chat_id)))
-            except Exception as e:
-                logger.warning(f"Telegram sendMessage failed: {e}")
+    update_id = update.get("update_id")
+    if isinstance(update_id, int):
+        if not db.mark_update_seen(update_id):
+            return {"ok": True}
 
+    background_tasks.add_task(_process_update, update)
     return {"ok": True}
 
 
