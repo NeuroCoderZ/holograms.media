@@ -214,6 +214,7 @@ from backend.routers.tria_sleep import router as tria_sleep_router
 from backend.routers import live
 from backend.hermes_family.router import router as hermes_family_router
 from backend.routers.earth import router as earth_router
+from backend.routers.telegram_bot import router as telegram_bot_router
 
 API_V1_PREFIX = "/api/v1"
 
@@ -257,6 +258,7 @@ app.include_router(gestures_ws.router)
 app.include_router(signaling_router)
 app.include_router(live.router)
 app.include_router(earth_router, prefix=f"{API_V1_PREFIX}", tags=["Earth Storage"])
+app.include_router(telegram_bot_router)
 
 
 @app.get("/healthz", tags=["System"])
