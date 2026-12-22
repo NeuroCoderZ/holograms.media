@@ -17,3 +17,19 @@ pattern = "dev.holograms.media/ws/*"
 zone_name = "holograms.media"
 
 # Для будущего прода добавим аналогичные роуты на holograms.media
+
+[[routes]]
+pattern = "holograms.media/api/*"
+zone_name = "holograms.media"
+
+[[routes]]
+pattern = "holograms.media/ws/*"
+zone_name = "holograms.media"
+
+[[routes]]
+pattern = "www.holograms.media/api/*"
+zone_name = "holograms.media"
+
+[[routes]]
+pattern = "www.holograms.media/ws/*"
+zone_name = "holograms.media"

@@ -1,6 +1,6 @@
-/api/v1/auth/token  https://holograms-media-dev-holograms-media-cb8383e3.koyeb.app/api/v1/auth/token  200
-/api/*  https://holograms-media-dev-holograms-media-cb8383e3.koyeb.app/api/:splat  200
-/ws/*   https://holograms-media-dev-holograms-media-cb8383e3.koyeb.app/ws/:splat   200
+/api/v1/auth/token  https://api.holograms.media/api/v1/auth/token  200
+/api/*  https://api.holograms.media/api/:splat  200
+/ws/*   https://api.holograms.media/ws/:splat   200
 
 # Static assets
 /wasm/*  /wasm/:splat  200

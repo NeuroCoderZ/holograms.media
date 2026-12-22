@@ -4,7 +4,7 @@
 // Воркеры ходят к Koyeb по IPv4 из сети Cloudflare — таймауты IPv6 исчезают.
 // WebSocket поддерживается нативно (websockets: true в wrangler.toml).
 
-const KOYEB_ORIGIN = 'https://holograms-media-dev-holograms-media-cb8383e3.koyeb.app';
+const KOYEB_ORIGIN = 'https://api.holograms.media';
 
 export default {
   async fetch(request, env, ctx) {

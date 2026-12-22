@@ -7,7 +7,7 @@
 // ИЛИ раскомментировать и настроить вариант для локального эмулятора.
 
 // Вариант 1: Для развернутых Cloud Functions (замените плейсхолдеры!)
-const API_BASE_URL = 'holograms-media-dev-holograms-media-cb8383e3.koyeb.app';
+const API_BASE_URL = 'api.holograms.media';
 
 // Проверка, что URL был изменен с плейсхолдеров
 if (API_BASE_URL) {

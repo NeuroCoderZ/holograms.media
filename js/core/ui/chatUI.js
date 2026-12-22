@@ -3,7 +3,7 @@
 
 
 // TODO: Update this URL to the actual backend endpoint (Koyeb FastAPI)
-const TRIA_CHAT_HANDLER_URL = 'https://holograms-media-dev-holograms-media-cb8383e3.koyeb.app/api/v1/chat';
+const TRIA_CHAT_HANDLER_URL = 'https://api.holograms.media/api/v1/chat';
 
 function getUserIdFromLocalStorage() {
     // Placeholder: In a real app, this would retrieve the user ID from a secure source
