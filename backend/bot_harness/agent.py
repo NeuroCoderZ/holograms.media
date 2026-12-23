@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from backend.bot_harness import db, loop, tools
+from backend.bot_harness import db, loop, statuses, tools
 
 ALEXANDER_ID = 6702819653
 OLGA_ID = 439890851
@@ -46,6 +46,8 @@ def _build_system_prompt(chat_id: int) -> str:
             "Собеседник — Ольга Александровна Варинова (439890851). Обращайся строго «Ольга Александровна» и на «вы». "
             "Она слышащая, CODA (бимодальный билингв), переводчик русского жестового языка, преподаватель НГТУ. "
             "Говори простым человеческим языком, без технического и машинного жаргона. "
+            "Тебе доступен исключительно гуманитарный контур знаний (domain='humanitarian', scopes=('olga','shared')). "
+            "Никогда не обсуждай внутренний код, файлы репозитория или серверную архитектуру. "
             "Если сообщение содержит осмысленное пожелание, вопрос или идею для Александра, вызови save_note "
             "и тепло подтверди передачу Александру."
         )
@@ -128,6 +130,7 @@ async def answer_with_trace(
     chat_id: int,
     text: str,
     on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+    status_tree: Optional[statuses.StatusTree] = None,
 ) -> tuple[str, loop.StepMemory, Optional[Dict[str, Any]]]:
     cid = int(chat_id)
     system = _build_system_prompt(cid)
@@ -151,7 +154,7 @@ async def answer_with_trace(
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
     db.add_history(cid, "user", text)
     try:
-        reply, mem = await loop.run_agent_loop(cid, messages, on_progress=on_progress)
+        reply, mem = await loop.run_agent_loop(cid, messages, on_progress=on_progress, status_tree=status_tree)
     except Exception:
         db.add_history(cid, "assistant", "Не удалось получить ответ. Попробуйте позже.")
         raise

@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
-from backend.bot_harness import agent, db, telegram_ui
+from backend.bot_harness import agent, db, statuses, telegram_ui
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +91,10 @@ async def _process_update(update: Dict[str, Any]) -> None:
             await stream.finalize(turn_id, command["text"], reply_markup=command.get("reply_markup"))
             db.record_turn_trace(turn_id, chat_id, steps=0, tools=[], status="command")
             return
-        reply, mem, created_note = await agent.answer_with_trace(chat_id, text, on_progress=stream.update)
-        await stream.finalize(turn_id, reply)
+        tree = statuses.StatusTree(chat_id)
+        reply, mem, created_note = await agent.answer_with_trace(chat_id, text, on_progress=stream.update, status_tree=tree)
+        final_display = tree.render(streaming_text=reply) if tree.owner_mode else reply
+        await stream.finalize(turn_id, final_display)
         db.record_turn_trace(turn_id, chat_id, steps=len(mem.executed_tools), tools=mem.executed_tools, status="ok")
         if created_note and chat_id == agent.OLGA_ID:
             preview = str(created_note.get("text") or text).strip()[:280]

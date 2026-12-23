@@ -1,4 +1,4 @@
-"""Стриминг ответа в Telegram одним баблом (sendMessage + throttled editMessageText ~1.2с) и outbound_log."""
+"""Стриминг ответа в Telegram одним баблом (sendMessage + throttled editMessageText ~1.0с) и outbound_log."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from backend.bot_harness import db
 
-EDIT_INTERVAL_SECONDS = 1.2
+EDIT_INTERVAL_SECONDS = 1.0
 MAX_CHUNK_CHARS = 3900
 
 TgCaller = Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
@@ -36,7 +36,7 @@ def split_telegram_text(text: str, limit: int = MAX_CHUNK_CHARS) -> List[str]:
 
 
 class SingleBubbleStream:
-    """Поддерживает одно сообщение-бабл в Telegram с троттлингом editMessageText (~1.2с)."""
+    """Поддерживает одно сообщение-бабл в Telegram с троттлингом editMessageText (~1.0с), без sendMessageDraft."""
 
     def __init__(
         self,
@@ -73,7 +73,11 @@ class SingleBubbleStream:
                 return self.message_id
             await self.tg_call(
                 "editMessageText",
-                {"chat_id": self.chat_id, "message_id": self.message_id, "text": snippet},
+                {
+                    "chat_id": self.chat_id,
+                    "message_id": self.message_id,
+                    "text": snippet,
+                },
             )
             self.last_text = snippet
             self.last_edit_ts = now
@@ -82,12 +86,11 @@ class SingleBubbleStream:
     async def finalize(
         self,
         turn_id: str,
-        final_text: str,
+        text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
     ) -> List[Optional[int]]:
+        final_text = (text or "").strip() or "Готово."
         chunks = split_telegram_text(final_text)
-        if not chunks:
-            return []
         sent_ids: List[Optional[int]] = []
         first = chunks[0]
         async with self._lock:

@@ -1,17 +1,16 @@
-"""Многошаговый agentic tool-calling цикл (до 25 ходов) строго через Polza DeepSeek V4.1 Flash."""
+"""Многошаговый agentic tool-calling цикл (до 25 ходов) со стримингом SSE через Polza DeepSeek V4.1 Flash."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
-from backend.bot_harness import llm, tools
+from backend.bot_harness import llm, statuses, tools
 
 MAX_STEPS = 25
 MAX_HISTORY_PAIRS = 14
@@ -71,43 +70,36 @@ async def chat_completion(
     messages: List[Dict[str, Any]],
     tool_schemas: Optional[List[Dict[str, Any]]] = None,
     max_tokens: int = 1600,
+    on_delta: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, Any]:
     key = llm._api_key()
     if not key:
         raise LoopLLMError("POLZA_API_KEY не задан", retryable=False)
-    payload: Dict[str, Any] = {
-        "model": llm.MODEL,
-        "messages": trim_tool_pairs(messages),
-        "temperature": 0.35,
-        "max_tokens": int(max_tokens),
-    }
-    if tool_schemas:
-        payload["tools"] = tool_schemas
-        payload["tool_choice"] = "auto"
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    trimmed = trim_tool_pairs(messages)
     last_err = "неизвестная ошибка"
     for attempt in range(llm.MAX_RETRIES + 1):
         try:
-            async with httpx.AsyncClient(timeout=llm.TIMEOUT_SECONDS) as client:
-                resp = await client.post(llm.POLZA_URL, json=payload, headers=headers)
-            if resp.status_code >= 500:
-                last_err = f"HTTP {resp.status_code}"
-                if attempt < llm.MAX_RETRIES:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
-                break
-            if resp.status_code >= 400:
-                raise LoopLLMError(f"Polza отклонил запрос: HTTP {resp.status_code}", retryable=False)
-            data = resp.json()
-            choices = data.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                raise LoopLLMError("Пустой choices от модели", retryable=True)
-            msg = choices[0].get("message") or {}
+            msg = await llm.stream_completion(
+                trimmed,
+                tools=tool_schemas or None,
+                on_delta=on_delta,
+                max_tokens=int(max_tokens),
+                temperature=0.35,
+            )
             if not isinstance(msg, dict):
                 raise LoopLLMError("Некорректный message от модели", retryable=True)
             return msg
         except LoopLLMError:
             raise
+        except llm.LLMError as exc:
+            err_txt = str(exc)
+            if "HTTP 5" in err_txt or "HTTP 429" in err_txt:
+                last_err = err_txt
+                if attempt < llm.MAX_RETRIES:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                break
+            raise LoopLLMError(err_txt, retryable=False) from exc
         except (httpx.TimeoutException, httpx.NetworkError, httpx.TransportError) as exc:
             last_err = type(exc).__name__
             if attempt < llm.MAX_RETRIES:
@@ -116,6 +108,9 @@ async def chat_completion(
         except Exception as exc:
             raise LoopLLMError(f"Сбой ответа Polza: {type(exc).__name__}", retryable=False) from exc
     raise LoopLLMError(f"Polza недоступен после повторов: {last_err}", retryable=True)
+
+
+_DEFAULT_CHAT_COMPLETION = chat_completion
 
 
 def _normalize_tool_calls(raw_calls: Any) -> List[Dict[str, Any]]:
@@ -142,14 +137,38 @@ async def run_agent_loop(
     messages: List[Dict[str, Any]],
     on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
     max_steps: int = MAX_STEPS,
+    status_tree: Optional[statuses.StatusTree] = None,
 ) -> Tuple[str, StepMemory]:
-    schemas = tools.tool_schemas_for_chat(chat_id)
+    cid = int(chat_id)
+    schemas = tools.tool_schemas_for_chat(cid)
     work: List[Dict[str, Any]] = list(messages)
     mem = StepMemory()
+    tree = status_tree if status_tree is not None else statuses.StatusTree(cid)
     steps_limit = min(MAX_STEPS, max(1, int(max_steps)))
 
-    for step in range(1, steps_limit + 1):
-        assistant_msg = await chat_completion(work, tool_schemas=schemas or None)
+    async def _emit(streaming_text: str = "") -> None:
+        if on_progress is not None:
+            await on_progress(tree.render(streaming_text=streaming_text))
+
+    async def _call_llm(work_msgs: List[Dict[str, Any]], tool_schemas: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
+        async def _on_delta(acc: str) -> None:
+            if on_progress is not None and acc and acc.strip():
+                if len(acc.strip()) >= 8:
+                    tree.on_composing()
+                await _emit(acc)
+
+        if chat_completion is _DEFAULT_CHAT_COMPLETION:
+            return await chat_completion(
+                work_msgs,
+                tool_schemas=tool_schemas,
+                on_delta=_on_delta if on_progress is not None else None,
+            )
+        return await chat_completion(work_msgs, tool_schemas=tool_schemas)
+
+    await _emit("")
+
+    for _step in range(1, steps_limit + 1):
+        assistant_msg = await _call_llm(work, schemas or None)
         content = str(assistant_msg.get("content") or "").strip()
         tool_calls = _normalize_tool_calls(assistant_msg.get("tool_calls"))
         if not tool_calls:
@@ -158,13 +177,12 @@ async def run_agent_loop(
             raise LoopLLMError("Пустой финальный ответ модели", retryable=True)
 
         work.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-        if on_progress and content:
-            await on_progress(content)
-
         for tc in tool_calls:
             fn = tc["function"]
             name = fn["name"]
             raw_args = fn["arguments"]
+            tree.on_tool(name)
+            await _emit("")
             repeat_count = mem.register(name, raw_args)
             if repeat_count >= 3:
                 result: Dict[str, Any] = {
@@ -172,7 +190,7 @@ async def run_agent_loop(
                     "error": f"Обнаружен повтор вызова '{name}' ({repeat_count} раз). Выбери другой шаг или дай финальный ответ.",
                 }
             else:
-                result = await asyncio.to_thread(tools.execute_tool, int(chat_id), name, raw_args)
+                result = await asyncio.to_thread(tools.execute_tool, cid, name, raw_args)
             work.append(
                 {
                     "role": "tool",
@@ -182,7 +200,7 @@ async def run_agent_loop(
                 }
             )
 
-    final_msg = await chat_completion(work, tool_schemas=None)
+    final_msg = await _call_llm(work, None)
     final_text = str(final_msg.get("content") or "").strip()
     if not final_text:
         raise LoopLLMError("Модель не сформировала ответ после лимита шагов", retryable=True)

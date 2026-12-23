@@ -49,42 +49,63 @@ def index_text(
     text: str,
     max_chars: int = MAX_CHUNK_CHARS,
     overlap: int = OVERLAP_CHARS,
+    domain: str = "humanitarian",
+    scope: str = "shared",
 ) -> List[int]:
     ids: List[int] = []
     for idx, piece in enumerate(split_text(text, max_chars=max_chars, overlap=overlap)):
-        cid = db.upsert_chunk(source_type, source_key, idx, title, piece)
+        cid = db.upsert_chunk(
+            source_type,
+            source_key,
+            idx,
+            title,
+            piece,
+            domain=domain,
+            scope=scope,
+        )
         ids.append(cid)
     return ids
 
 
-def index_markdown_file(path: Path, repo_root: Path) -> List[int]:
+def index_markdown_file(
+    path: Path,
+    repo_root: Path,
+    domain: str = "humanitarian",
+    scope: str = "shared",
+) -> List[int]:
     raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     if not raw:
         return []
     rel = str(path.resolve().relative_to(repo_root.resolve()))
     matches = list(_HEADING_RE.finditer(raw))
     if not matches:
-        return index_text("doc", rel, path.stem, raw)
+        return index_text("doc", rel, path.stem, raw, domain=domain, scope=scope)
     created: List[int] = []
-    prefix = raw[: matches[0].start()].strip()
+    prefix = raw[: matches [0].start()].strip()
     if prefix:
-        created.extend(index_text("doc", f"{rel}#intro", path.stem, prefix))
+        created.extend(index_text("doc", f"{rel}#intro", path.stem, prefix, domain=domain, scope=scope))
     for i, m in enumerate(matches):
         sec_title = f"{path.stem}: {m.group(2).strip()}"
         body_start = m.end()
         body_end = matches[i + 1].start() if i + 1 < len(matches) else len(raw)
         body = raw[body_start:body_end].strip()
         if body:
-            created.extend(index_text("doc", f"{rel}#{i}", sec_title, body))
+            created.extend(index_text("doc", f"{rel}#{i}", sec_title, body, domain=domain, scope=scope))
     return created
 
 
-def index_docs_dir(docs_dir: Path, repo_root: Path, patterns: Iterable[str] = ("*.md",)) -> int:
+def index_docs_dir(
+    docs_dir: Path,
+    repo_root: Path,
+    patterns: Iterable[str] = ("*.md",),
+    domain: str = "humanitarian",
+    scope: str = "shared",
+) -> int:
     if not docs_dir.is_dir():
         return 0
     total = 0
     for pat in patterns:
         for fp in sorted(docs_dir.rglob(pat)):
             if fp.is_file():
-                total += len(index_markdown_file(fp, repo_root))
+                total += len(index_markdown_file(fp, repo_root, domain=domain, scope=scope))
     return total

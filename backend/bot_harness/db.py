@@ -10,11 +10,14 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+import struct
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "olga_varinova.db"
 TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]{2,}")
+VALID_DOMAINS = ("humanitarian", "technical")
+VALID_SCOPES = ("alexander", "olga", "shared")
 
 
 def get_db_path() -> Path:
@@ -30,6 +33,8 @@ def _connect() -> Iterator[sqlite3.Connection]:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
+    con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA cache_size=-4000")
     try:
         yield con
         con.commit()
@@ -94,13 +99,23 @@ def init_bot_tables() -> None:
                 chunk_index INTEGER NOT NULL DEFAULT 0,
                 title TEXT NOT NULL DEFAULT '',
                 content TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT 'humanitarian' CHECK(domain IN ('humanitarian','technical')),
+                scope TEXT NOT NULL DEFAULT 'shared' CHECK(scope IN ('alexander','olga','shared')),
                 content_hash TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
             )
             """
         )
+        chunk_cols = _table_columns(con, "content_chunks")
+        if "domain" not in chunk_cols:
+            con.execute("ALTER TABLE content_chunks ADD COLUMN domain TEXT NOT NULL DEFAULT 'humanitarian' CHECK(domain IN ('humanitarian','technical'))")
+        if "scope" not in chunk_cols:
+            con.execute("ALTER TABLE content_chunks ADD COLUMN scope TEXT NOT NULL DEFAULT 'shared' CHECK(scope IN ('alexander','olga','shared'))")
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_source ON content_chunks(source_type, source_key)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_domain_scope ON content_chunks(domain, scope)"
         )
         con.execute(
             """
@@ -119,7 +134,45 @@ def init_bot_tables() -> None:
                 model TEXT NOT NULL DEFAULT '',
                 dim INTEGER NOT NULL DEFAULT 768,
                 vector_json TEXT NOT NULL DEFAULT '[]',
+                vector_blob BLOB,
                 embed_status TEXT NOT NULL DEFAULT 'pending',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        emb_cols = _table_columns(con, "embeddings_768")
+        if "vector_blob" not in emb_cols:
+            con.execute("ALTER TABLE embeddings_768 ADD COLUMN vector_blob BLOB")
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dossier_cells (
+                cell_uid TEXT PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'shared',
+                dirty INTEGER NOT NULL DEFAULT 0,
+                dossier_json TEXT NOT NULL DEFAULT '{}',
+                dossier_summary TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dialog_memory (
+                chat_id INTEGER PRIMARY KEY,
+                summary TEXT NOT NULL DEFAULT '',
+                last_message_id INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS in_flight_turns (
+                turn_id TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                attempts INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
             """
@@ -272,29 +325,55 @@ def list_notes(limit: int = 20) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def pack_vector_blob(vector: Sequence[float]) -> bytes:
+    if not vector:
+        return b""
+    return struct.pack(f"<{len(vector)}f", *(float(v) for v in vector))
+
+
+def unpack_vector_blob(blob: Optional[bytes], dim: Optional[int] = None) -> List[float]:
+    if not blob:
+        return []
+    count = len(blob) // 4
+    if dim and dim > 0:
+        count = min(count, int(dim))
+    if count <= 0:
+        return []
+    return list(struct.unpack(f"<{count}f", blob[: count * 4]))
+
+
 def upsert_chunk(
     source_type: str,
     source_key: str,
     chunk_index: int,
     title: str,
     content: str,
+    domain: str = "humanitarian",
+    scope: str = "shared",
 ) -> int:
     init_bot_tables()
+    dom = domain if domain in VALID_DOMAINS else "humanitarian"
+    scp = scope if scope in VALID_SCOPES else "shared"
     clean = (content or "").strip()
     digest = hashlib.sha256(f"{source_type}:{source_key}:{chunk_index}:{clean}".encode("utf-8")).hexdigest()
     now = _now()
     with _connect() as con:
         existing = con.execute(
-            "SELECT id FROM content_chunks WHERE content_hash = ?", (digest,)
+            "SELECT id, domain, scope FROM content_chunks WHERE content_hash = ?", (digest,)
         ).fetchone()
         if existing:
+            if existing["domain"] != dom or existing["scope"] != scp:
+                con.execute(
+                    "UPDATE content_chunks SET domain = ?, scope = ? WHERE id = ?",
+                    (dom, scp, int(existing["id"])),
+                )
             return int(existing["id"])
         cur = con.execute(
             """
-            INSERT INTO content_chunks(source_type, source_key, chunk_index, title, content, content_hash, created_at)
- VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO content_chunks(source_type, source_key, chunk_index, title, content, domain, scope, content_hash, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (source_type, source_key, int(chunk_index), title.strip(), clean, digest, now),
+            (source_type, source_key, int(chunk_index), title.strip(), clean, dom, scp, digest, now),
         )
         chunk_id = int(cur.lastrowid)
         con.execute(
@@ -310,19 +389,21 @@ def upsert_chunk(
 
 def save_embedding(chunk_id: int, vector: List[float], model: str = "embeddinggemma-768") -> None:
     init_bot_tables()
+    blob = pack_vector_blob(vector)
     with _connect() as con:
         con.execute(
             """
-            INSERT INTO embeddings_768(chunk_id, model, dim, vector_json, embed_status, updated_at)
-            VALUES (?, ?, ?, ?, 'ready', ?)
+            INSERT INTO embeddings_768(chunk_id, model, dim, vector_json, vector_blob, embed_status, updated_at)
+            VALUES (?, ?, ?, '', ?, 'ready', ?)
             ON CONFLICT(chunk_id) DO UPDATE SET
                 model=excluded.model,
                 dim=excluded.dim,
-                vector_json=excluded.vector_json,
+                vector_json='',
+                vector_blob=excluded.vector_blob,
                 embed_status='ready',
                 updated_at=excluded.updated_at
             """,
-            (int(chunk_id), model, len(vector), json.dumps(vector), _now()),
+            (int(chunk_id), model, len(vector), blob, _now()),
         )
 
 

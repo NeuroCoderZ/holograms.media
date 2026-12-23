@@ -70,10 +70,25 @@ def _tool_search_dossier(args: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "results": hits}
 
 
-def _tool_search_knowledge(args: Dict[str, Any]) -> Dict[str, Any]:
+def acl_for_chat(chat_id: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    cid = int(chat_id)
+    if cid == OLGA_ID:
+        return ("humanitarian",), ("olga", "shared")
+    if cid == ALEXANDER_ID:
+        return ("humanitarian", "technical"), ("alexander", "olga", "shared")
+    return ("humanitarian",), ("shared",)
+
+
+def _tool_search_knowledge(chat_id: int, args: Dict[str, Any]) -> Dict[str, Any]:
     query = str(args.get("query") or "").strip()
     limit = min(8, max(1, int(args.get("limit") or 5)))
-    hits = rag.hybrid_search(query, limit=limit)
+    allowed_domains, allowed_scopes = acl_for_chat(int(chat_id))
+    hits = rag.hybrid_search(
+        query,
+        limit=limit,
+        allowed_domains=allowed_domains,
+        allowed_scopes=allowed_scopes,
+    )
     return {"ok": True, "results": hits}
 
 
@@ -82,7 +97,15 @@ def _tool_save_note(chat_id: int, args: Dict[str, Any]) -> Dict[str, Any]:
     if not is_meaningful_note(text):
         return {"ok": False, "saved": False, "reason": "too_short_or_trivial"}
     note_id = db.add_note(chat_id, text)
-    chunker.index_text("note", f"note:{note_id}", f"Заметка #{note_id}", text)
+    note_scope = "olga" if int(chat_id) == OLGA_ID else "alexander"
+    chunker.index_text(
+        "note",
+        f"note:{note_id}",
+        f"Заметка #{note_id}",
+        text,
+        domain="humanitarian",
+        scope=note_scope,
+    )
     return {"ok": True, "saved": True, "note_id": note_id, "text": text}
 
 
@@ -356,7 +379,7 @@ def execute_tool(chat_id: int, name: str, raw_args: Any) -> Dict[str, Any]:
 
     dispatch: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
         "search_dossier": _tool_search_dossier,
-        "search_knowledge": _tool_search_knowledge,
+        "search_knowledge": lambda a: _tool_search_knowledge(int(chat_id), a),
         "save_note": lambda a: _tool_save_note(int(chat_id), a),
         "list_notes": _tool_list_notes,
         "read_file": _tool_read_file,
