@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from backend.bot_harness import agent, db, llm
+from backend.bot_harness import agent, chunker, db, llm, loop, rag, telegram_ui, tools
 from backend.routers import telegram_bot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -130,11 +130,12 @@ def test_history_isolation(bot_db):
 def test_notes_persistence_and_olga_prompt(bot_db, monkeypatch):
     captured = {}
 
-    async def fake_chat(messages, max_tokens=1200):
+    async def fake_completion(messages, tool_schemas=None, max_tokens=1600):
         captured["messages"] = messages
-        return "Передам Александру."
+        captured["tools"] = [t["function"]["name"] for t in (tool_schemas or [])]
+        return {"role": "assistant", "content": "Передам Александру."}
 
-    monkeypatch.setattr(llm, "chat", fake_chat)
+    monkeypatch.setattr(loop, "chat_completion", fake_completion)
     reply = asyncio.run(agent.answer(agent.OLGA_ID, "Передайте Александру просьбу показать крупнее шрифт."))
     assert reply == "Передам Александру."
     notes = db.list_notes()
@@ -143,9 +144,83 @@ def test_notes_persistence_and_olga_prompt(bot_db, monkeypatch):
     system = captured["messages"][0]["content"]
     assert "Ольга Александровна" in system
     assert "слышащая, CODA" in system
-    for banned in ("WebGPU", "WebXR", "эмбеддинг", "SQLite"):
-        assert banned not in system
+    assert "простым, тёплым человеческим языком" in system
+    assert "инженерный, сухой" not in system
+    assert set(captured["tools"]) == {"search_dossier", "search_knowledge", "save_note"}
     notes_cmd = agent.handle_command(agent.ALEXANDER_ID, "/notes")
     assert "крупнее шрифт" in notes_cmd["text"]
     start = agent.handle_command(agent.OLGA_ID, "/start")
     assert start["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://holograms.media"
+
+
+def test_tool_loop_pair_window_and_permissions(bot_db, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOLO_REPO_ROOT", str(tmp_path))
+    (tmp_path / "README.md").write_text("# Holo Test", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+
+    assert tools.execute_tool(agent.OLGA_ID, "safe_shell", {"command": "echo 1"})["ok"] is False
+    assert tools.execute_tool(agent.OLGA_ID, "write_file", {"path": "x.txt", "content": "1"})["ok"] is False
+    assert tools.execute_tool(agent.ALEXANDER_ID, "read_file", {"path": ".env"})["ok"] is False
+    assert tools.execute_tool(agent.ALEXANDER_ID, "read_file", {"path": "../outside.txt"})["ok"] is False
+    assert tools.execute_tool(agent.ALEXANDER_ID, "safe_shell", {"command": "rm -rf /tmp/x"})["ok"] is False
+    assert tools.execute_tool(agent.ALEXANDER_ID, "safe_shell", {"command": "cat .env"})["ok"] is False
+
+    calls = []
+
+    async def fake_completion(messages, tool_schemas=None, max_tokens=1600):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {
+                "role": "assistant",
+                "content": "Читаю README...",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "README.md"}'}}
+                ],
+            }
+        return {"role": "assistant", "content": "Готово: Holo Test"}
+
+    monkeypatch.setattr(loop, "chat_completion", fake_completion)
+    out, mem = asyncio.run(
+        loop.run_agent_loop(
+            agent.ALEXANDER_ID,
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "проверь README"}],
+        )
+    )
+    assert out == "Готово: Holo Test"
+    assert mem.executed_tools == ["read_file"]
+
+    pair_msgs = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "u1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "name": "read_file", "content": "ok"},
+        {"role": "user", "content": "u2"},
+    ]
+    trimmed = loop.trim_tool_pairs(pair_msgs, max_turns=2)
+    assert [m["role"] for m in trimmed] == ["system", "assistant", "tool", "user"]
+
+
+def test_chunker_fts_rrf_notes_and_single_bubble(bot_db, monkeypatch):
+    ids = chunker.index_text("doc", "guide.md", "Руководство", "РЖЯ и пространственный синтез звука работают в браузере.")
+    assert ids
+    hits = rag.hybrid_search("пространственный синтез", limit=3)
+    assert hits and hits[0]["mode"] == "fts5"
+
+    assert tools.is_meaningful_note("привет") is False
+    assert tools.is_meaningful_note("Спасибо!") is False
+    assert tools.is_meaningful_note("Добавьте пожалуйста настройку контраста жестов") is True
+
+    sent = []
+
+    async def fake_tg(method, payload):
+        sent.append((method, payload))
+        return {"ok": True, "result": {"message_id": 777}}
+
+    stream = telegram_ui.SingleBubbleStream(agent.ALEXANDER_ID, fake_tg, edit_interval=10.0)
+    asyncio.run(stream.update("Шаг 1"))
+    asyncio.run(stream.update("Шаг 2 — должен быть отброшен троттлингом"))
+    asyncio.run(stream.finalize("turn_1", "Финальный ответ"))
+    assert [m for m, _ in sent] == ["sendMessage", "editMessageText"]
+    with db._connect() as con:
+        row = con.execute("SELECT turn_id, message_id, chunks_count FROM outbound_log WHERE turn_id='turn_1'").fetchone()
+    assert row is not None and row["message_id"] == 777 and row["chunks_count"] == 1

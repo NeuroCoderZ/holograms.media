@@ -1,46 +1,62 @@
-"""Логика ассистента: команды, контекст досье, история и заметки."""
+"""Логика ассистента: SOUL/RULES/skills, tool-loop, dossier, history and notes."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from backend.bot_harness import db, llm
+from backend.bot_harness import db, loop, tools
 
 ALEXANDER_ID = 6702819653
 OLGA_ID = 439890851
 ALLOWED_IDS = frozenset({ALEXANDER_ID, OLGA_ID})
 WEBAPP_URL = "https://holograms.media"
 ROOT = Path(__file__).resolve().parents[2]
+HARNESS_DIR = Path(__file__).resolve().parent
 
-BASE_PROMPT = (
-    "Ты — лёгкий ассистент проекта holograms.media. Отвечай только о проекте holograms.media, "
-    "его досье и текущей задаче. Не упоминай другие проекты экосистемы и не выдумывай факты. "
-    "Пиши по-русски, кратко и по делу, без технического жаргона, если собеседник не инженер."
-)
+def _read_md(rel: str) -> str:
+    p = HARNESS_DIR / rel
+    if p.is_file():
+        try:
+            return p.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return ""
+    return ""
 
-ALEXANDER_PROMPT = (
-    "Собеседник — Александр (Нейрокодер), главный архитектор проекта. "
-    "Стиль: инженерный, сухой, краткий. Сначала прямой ответ, затем 2-3 факта. "
-    "Опирайся на фрагменты досье и обзор документации проекта. Команда /notes показывает "
-    "пожелания и вопросы Ольги Александровны."
-)
 
-OLGA_PROMPT = (
-    "Собеседник — Ольга Александровна Варинова. Обращайся строго «Ольга Александровна» и на «вы». "
-    "Она слышащая, CODA (бимодальный билингв), переводчик русского жестового языка, "
-    "преподаватель НГТУ. Говори простым человеческим языком, без технических терминов и "
-    "машинного жаргона. "
-    "Если она высказывает пожелание или задаёт вопрос, кратко подтверди, что передашь Александру. "
-    "Не выдумывай сведения, которых нет в досье."
-)
+def _build_system_prompt(chat_id: int) -> str:
+    parts: List[str] = [
+        "Ты — автономный AI-ассистент проекта holograms.media. Отвечай строго по делу, по-русски, "
+        "не упоминай сторонние проекты и не выдумывай факты."
+    ]
+    for rel in ("SOUL.md", "RULES.md", "skills/dossier_and_notes.md"):
+        txt = _read_md(rel)
+        if txt:
+            parts.append(txt)
+    if int(chat_id) == ALEXANDER_ID:
+        txt = _read_md("skills/repo_engineering.md")
+        if txt:
+            parts.append(txt)
+        parts.append(
+            "Собеседник — Александр (6702819653). Стиль: инженерный, сухой, конкретный (сначала факт, "
+            "затем 2-3 ключевых детали). Используй доступные инструменты вместо догадок."
+        )
+    else:
+        parts.append(
+            "Собеседник — Ольга Александровна Варинова (439890851). Обращайся строго «Ольга Александровна» и на «вы». "
+            "Она слышащая, CODA (бимодальный билингв), переводчик русского жестового языка, преподаватель НГТУ. "
+            "Говори простым человеческим языком, без технического и машинного жаргона. "
+            "Если сообщение содержит осмысленное пожелание, вопрос или идею для Александра, вызови save_note "
+            "и тепло подтверди передачу Александру."
+        )
+    return (chr(10) * 2).join(parts)
 
 
 def _welcome_payload(chat_id: int) -> Dict[str, Any]:
     return {
         "text": (
             "Здравствуйте! Это ассистент Holograms.media — пространственного "
-            "XR-синтезатора и визуализации звука.\n\n"
+            "XR-синтезатора и визуализации звука." + chr(10) * 2 +
             "Нажмите кнопку ниже, чтобы открыть Mini App."
         ),
         "reply_markup": {
@@ -54,29 +70,21 @@ def _project_overview() -> str:
     readme = ROOT / "README.md"
     if readme.is_file():
         try:
-            head = [ln.strip() for ln in readme.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()][:12]
+            head = [ln.strip() for ln in readme.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()][:10]
             if head:
-                parts.append("README:\n" + "\n".join(head)[:900])
+                parts.append("README:" + chr(10) + chr(10).join(head)[:800])
         except OSError:
             pass
     progress = ROOT / "PROGRESS.md"
     if progress.is_file():
         try:
             lines = progress.read_text(encoding="utf-8", errors="ignore").splitlines()
-            entries = [ln.strip() for ln in lines if ln.strip() and not ln.startswith("#")][:4]
+            entries = [ln.strip() for ln in lines if ln.strip() and not ln.startswith("#")][:3]
             if entries:
-                parts.append("Свежие записи PROGRESS:\n" + "\n".join(entries)[:1200])
+                parts.append("Свежие записи PROGRESS:" + chr(10) + chr(10).join(entries)[:1000])
         except OSError:
             pass
-    docs_dir = ROOT / "docs"
-    if docs_dir.is_dir():
-        try:
-            names = sorted(p.name for p in docs_dir.iterdir() if p.is_file() and p.suffix in {".md", ".txt"})[:15]
-            if names:
-                parts.append("Документы: " + ", ".join(names))
-        except OSError:
-            pass
-    return "\n\n".join(parts)
+    return (chr(10) * 2).join(parts)
 
 
 def _dossier_context(query: str, for_olga: bool) -> str:
@@ -93,48 +101,64 @@ def _dossier_context(query: str, for_olga: bool) -> str:
             )
     hits = db.search_dossier(query, limit=3)
     for hit in hits:
-        parts.append(f"[{hit['title']}]\n{hit['snippet']}")
-    return "\n\n".join(parts)[:3000]
+        parts.append(f"[{hit['title']}]" + chr(10) + hit['snippet'])
+    return (chr(10) * 2).join(parts)[:2500]
 
 
 def handle_command(chat_id: int, text: str) -> Optional[Dict[str, Any]]:
-    cmd = (text or "").strip().split()[0].lower() if (text or "").strip().startswith("/") else ""
+    raw = (text or "").strip()
+    cmd = raw.split()[0].lower() if raw.startswith("/") else ""
     if cmd == "/start":
         return _welcome_payload(chat_id)
     if cmd == "/reset":
         db.clear_history(chat_id)
         return {"text": "История этого чата очищена."}
     if cmd == "/notes":
-        if chat_id != ALEXANDER_ID:
+        if int(chat_id) != ALEXANDER_ID:
             return {"text": "Эта команда доступна только Александру."}
         notes = db.list_notes(limit=20)
         if not notes:
             return {"text": "Заметок от Ольги Александровны пока нет."}
         lines = [f"#{n['id']} {n['created_at']}: {n['text']}" for n in reversed(notes)]
-        return {"text": "Пожелания и вопросы Ольги Александровны:\n" + "\n".join(lines)}
+        return {"text": "Пожелания и вопросы Ольги Александровны:" + chr(10) + chr(10).join(lines)}
     return None
 
 
-async def answer(chat_id: int, text: str) -> str:
-    system = BASE_PROMPT + "\n\n" + (OLGA_PROMPT if chat_id == OLGA_ID else ALEXANDER_PROMPT)
+async def answer_with_trace(
+    chat_id: int,
+    text: str,
+    on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+) -> tuple[str, loop.StepMemory, Optional[Dict[str, Any]]]:
+    cid = int(chat_id)
+    system = _build_system_prompt(cid)
     context_parts: List[str] = []
-    if chat_id == OLGA_ID:
-        db.add_note(chat_id, text)
-    dossier = _dossier_context(text, for_olga=chat_id == OLGA_ID)
+    created_note: Optional[Dict[str, Any]] = None
+    if cid == OLGA_ID and tools.is_meaningful_note(text):
+        note_res = tools.execute_tool(cid, "save_note", {"text": text})
+        if note_res.get("saved"):
+            created_note = note_res
+    dossier = _dossier_context(text, for_olga=cid == OLGA_ID)
     if dossier:
-        context_parts.append("Контекст досье:\n" + dossier)
-    if chat_id == ALEXANDER_ID:
+        context_parts.append("Контекст досье:" + chr(10) + dossier)
+    if cid == ALEXANDER_ID:
         overview = _project_overview()
         if overview:
-            context_parts.append("Обзор проекта:\n" + overview)
-    system += "\n\n" + "\n\n".join(context_parts)
-    history = db.get_history(chat_id, limit=12)
-    messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
-    db.add_history(chat_id, "user", text)
+            context_parts.append("Обзор проекта:" + chr(10) + overview)
+    if context_parts:
+        system += (chr(10) * 2) + (chr(10) * 2).join(context_parts)
+
+    history = db.get_history(cid, limit=12)
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system}, *history, {"role": "user", "content": text}]
+    db.add_history(cid, "user", text)
     try:
-        reply = await llm.chat(messages)
+        reply, mem = await loop.run_agent_loop(cid, messages, on_progress=on_progress)
     except Exception:
-        db.add_history(chat_id, "assistant", "Не удалось получить ответ. Попробуйте позже.")
+        db.add_history(cid, "assistant", "Не удалось получить ответ. Попробуйте позже.")
         raise
-    db.add_history(chat_id, "assistant", reply)
+    db.add_history(cid, "assistant", reply, meta={"tools": mem.executed_tools} if mem.executed_tools else None)
+    return reply, mem, created_note
+
+
+async def answer(chat_id: int, text: str) -> str:
+    reply, _, _ = await answer_with_trace(chat_id, text)
     return reply

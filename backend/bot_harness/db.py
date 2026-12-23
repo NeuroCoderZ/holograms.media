@@ -1,14 +1,16 @@
-"""Доступ к досье data/olga_varinova.db и служебным таблицам бота."""
+"""Доступ к data/olga_varinova.db и служебным таблицам бота."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List
+from typing import Any, Dict, Iterator, List, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = ROOT / "data" / "olga_varinova.db"
@@ -23,8 +25,11 @@ def get_db_path() -> Path:
 @contextmanager
 def _connect() -> Iterator[sqlite3.Connection]:
     path = get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path), timeout=10.0)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
     try:
         yield con
         con.commit()
@@ -36,6 +41,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    rows = con.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
 def init_bot_tables() -> None:
     with _connect() as con:
         con.execute(
@@ -45,10 +55,14 @@ def init_bot_tables() -> None:
                 chat_id INTEGER NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
+                meta_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             )
             """
         )
+        cols = _table_columns(con, "bot_chat_history")
+        if "meta_json" not in cols:
+            con.execute("ALTER TABLE bot_chat_history ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_bot_history_chat ON bot_chat_history(chat_id, id)"
         )
@@ -71,16 +85,81 @@ def init_bot_tables() -> None:
             )
             """
         )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS content_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_type TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                content_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_source ON content_chunks(source_type, source_key)"
+        )
+        con.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                title,
+                content,
+                content='content_chunks',
+                content_rowid='id'
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS embeddings_768 (
+                chunk_id INTEGER PRIMARY KEY,
+                model TEXT NOT NULL DEFAULT '',
+                dim INTEGER NOT NULL DEFAULT 768,
+                vector_json TEXT NOT NULL DEFAULT '[]',
+                embed_status TEXT NOT NULL DEFAULT 'pending',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS turn_traces (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                turn_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                steps INTEGER NOT NULL DEFAULT 0,
+                tools_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'ok',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS outbound_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                turn_id TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER,
+                chunks_count INTEGER NOT NULL DEFAULT 1,
+                text_preview TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
 
 
-def _fts_query(text: str) -> str:
+def fts_query(text: str) -> str:
     tokens = TOKEN_RE.findall((text or "").lower())[:12]
     return " OR ".join('"' + t.replace('"', "") + '"' for t in tokens)
 
 
 def search_dossier(query: str, limit: int = 3) -> List[Dict[str, str]]:
     """Поиск по разделам досье через FTS5."""
-    match = _fts_query(query)
+    match = fts_query(query)
     if not match:
         return []
     init_bot_tables()
@@ -117,27 +196,43 @@ def get_person() -> Dict[str, str]:
     return {k: (row[k] or "") for k in row.keys()}
 
 
-def add_history(chat_id: int, role: str, content: str) -> None:
+def add_history(
+    chat_id: int,
+    role: str,
+    content: str,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
     init_bot_tables()
+    meta_json = json.dumps(meta, ensure_ascii=False) if meta else ""
     with _connect() as con:
         con.execute(
-            "INSERT INTO bot_chat_history(chat_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (int(chat_id), role, content, _now()),
+            "INSERT INTO bot_chat_history(chat_id, role, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?)",
+            (int(chat_id), role, content, meta_json, _now()),
         )
 
-
-def get_history(chat_id: int, limit: int = 12) -> List[Dict[str, str]]:
+def get_history(chat_id: int, limit: int = 16) -> List[Dict[str, Any]]:
     init_bot_tables()
     with _connect() as con:
         rows = con.execute(
             """
-            SELECT role, content FROM bot_chat_history
+            SELECT role, content, meta_json FROM bot_chat_history
             WHERE chat_id = ?
             ORDER BY id DESC LIMIT ?
             """,
             (int(chat_id), int(limit)),
         ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    out: List[Dict[str, Any]] = []
+    for r in reversed(rows):
+        item: Dict[str, Any] = {"role": r["role"], "content": r["content"]}
+        if r["meta_json"]:
+            try:
+                extra = json.loads(r["meta_json"])
+                if isinstance(extra, dict):
+                    item.update(extra)
+            except json.JSONDecodeError:
+                pass
+        out.append(item)
+    return out
 
 
 def clear_history(chat_id: int) -> int:
@@ -148,7 +243,6 @@ def clear_history(chat_id: int) -> int:
 
 
 def mark_update_seen(update_id: int) -> bool:
-    """True — update новый; False — уже обработан (дубликат)."""
     init_bot_tables()
     with _connect() as con:
         cur = con.execute(
@@ -176,3 +270,92 @@ def list_notes(limit: int = 20) -> List[Dict[str, Any]]:
             (int(limit),),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def upsert_chunk(
+    source_type: str,
+    source_key: str,
+    chunk_index: int,
+    title: str,
+    content: str,
+) -> int:
+    init_bot_tables()
+    clean = (content or "").strip()
+    digest = hashlib.sha256(f"{source_type}:{source_key}:{chunk_index}:{clean}".encode("utf-8")).hexdigest()
+    now = _now()
+    with _connect() as con:
+        existing = con.execute(
+            "SELECT id FROM content_chunks WHERE content_hash = ?", (digest,)
+        ).fetchone()
+        if existing:
+            return int(existing["id"])
+        cur = con.execute(
+            """
+            INSERT INTO content_chunks(source_type, source_key, chunk_index, title, content, content_hash, created_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (source_type, source_key, int(chunk_index), title.strip(), clean, digest, now),
+        )
+        chunk_id = int(cur.lastrowid)
+        con.execute(
+            "INSERT INTO chunks_fts(rowid, title, content) VALUES (?, ?, ?)",
+            (chunk_id, title.strip(), clean),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO embeddings_768(chunk_id, embed_status, updated_at) VALUES (?, 'pending', ?)",
+            (chunk_id, now),
+        )
+        return chunk_id
+
+
+def save_embedding(chunk_id: int, vector: List[float], model: str = "embeddinggemma-768") -> None:
+    init_bot_tables()
+    with _connect() as con:
+        con.execute(
+            """
+            INSERT INTO embeddings_768(chunk_id, model, dim, vector_json, embed_status, updated_at)
+            VALUES (?, ?, ?, ?, 'ready', ?)
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                model=excluded.model,
+                dim=excluded.dim,
+                vector_json=excluded.vector_json,
+                embed_status='ready',
+                updated_at=excluded.updated_at
+            """,
+            (int(chunk_id), model, len(vector), json.dumps(vector), _now()),
+        )
+
+
+def record_turn_trace(
+    turn_id: str,
+    chat_id: int,
+    steps: int,
+    tools: List[str],
+    status: str = "ok",
+) -> int:
+    init_bot_tables()
+    with _connect() as con:
+        cur = con.execute(
+            "INSERT INTO turn_traces(turn_id, chat_id, steps, tools_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (turn_id, int(chat_id), int(steps), json.dumps(tools, ensure_ascii=False), status, _now()),
+        )
+        return int(cur.lastrowid)
+
+
+def record_outbound_log(
+    turn_id: str,
+    chat_id: int,
+    message_id: Optional[int],
+    chunks_count: int,
+    text_preview: str,
+) -> int:
+    init_bot_tables()
+    with _connect() as con:
+        cur = con.execute(
+            """
+            INSERT INTO outbound_log(turn_id, chat_id, message_id, chunks_count, text_preview, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (turn_id, int(chat_id), message_id, int(chunks_count), (text_preview or "")[:240], _now()),
+        )
+        return int(cur.lastrowid)

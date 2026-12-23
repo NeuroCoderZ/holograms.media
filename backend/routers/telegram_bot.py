@@ -1,12 +1,13 @@
 import logging
 import os
 import secrets
+import uuid
 from typing import Any, Dict, Optional
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 
-from backend.bot_harness import agent, db
+from backend.bot_harness import agent, db, telegram_ui
 
 logger = logging.getLogger(__name__)
 
@@ -82,17 +83,31 @@ async def _process_update(update: Dict[str, Any]) -> None:
         await _tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
     except Exception as exc:
         logger.warning("Telegram sendChatAction failed: %s", exc)
+    turn_id = uuid.uuid4().hex[:16]
+    stream = telegram_ui.SingleBubbleStream(chat_id, _tg_call)
     try:
         command = agent.handle_command(chat_id, text)
         if command is not None:
-            await _send_message(chat_id, command["text"], command.get("reply_markup"))
+            await stream.finalize(turn_id, command["text"], reply_markup=command.get("reply_markup"))
+            db.record_turn_trace(turn_id, chat_id, steps=0, tools=[], status="command")
             return
-        reply = await agent.answer(chat_id, text)
-        await _send_message(chat_id, reply)
+        reply, mem, created_note = await agent.answer_with_trace(chat_id, text, on_progress=stream.update)
+        await stream.finalize(turn_id, reply)
+        db.record_turn_trace(turn_id, chat_id, steps=len(mem.executed_tools), tools=mem.executed_tools, status="ok")
+        if created_note and chat_id == agent.OLGA_ID:
+            preview = str(created_note.get("text") or text).strip()[:280]
+            try:
+                await _send_message(
+                    agent.ALEXANDER_ID,
+                    f"Новая заметка #{created_note.get('note_id')} от Ольги Александровны:" + chr(10) + preview,
+                )
+            except Exception as notify_exc:
+                logger.warning("Admin note notify failed: %s", notify_exc)
     except Exception as exc:
         logger.warning("Bot processing failed: %s", exc)
+        db.record_turn_trace(turn_id, chat_id, steps=0, tools=[], status="error")
         try:
-            await _send_message(chat_id, ERROR_TEXT)
+            await stream.finalize(turn_id, ERROR_TEXT)
         except Exception as send_exc:
             logger.warning("Telegram error send failed: %s", send_exc)
 
